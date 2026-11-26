@@ -50,3 +50,8 @@ Tested 2026-11-26:
 - An unknown key got one signed refusal; three duplicates were held back by the rate limit.
 - A tampered signature was dropped.
 - Unpin deleted the data from Storage and unpinned it from Kubo.
+
+## Licence
+
+MIT or Apache-2.0, at your option. `PIN-HUB.md` is the logos-pin v1 spec written with the Fileverse
+Basecamp project.

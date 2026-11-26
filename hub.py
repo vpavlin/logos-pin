@@ -62,7 +62,7 @@ def load_json(name, default):
 
 CFG = load_json("hub.json", {})
 CFG.setdefault("allow", {})
-CFG.setdefault("storageApi", "http://[fdb0:9afc:a5ef:f167:7ad7:68b7:aca0:b9fa]:8480/api/storage/v1")
+CFG.setdefault("storageApi", "http://127.0.0.1:8080/api/storage/v1")   # set the real one in hub.json
 CFG.setdefault("kuboApi", "http://127.0.0.1:5001/api/v0")
 
 STATE = load_json("state.json", {"pins": {}, "usage": {}, "seen": {}})

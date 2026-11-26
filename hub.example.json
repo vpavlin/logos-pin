@@ -1,0 +1,7 @@
+{
+  "storageApi": "http://127.0.0.1:8080/api/storage/v1",
+  "kuboApi": "http://127.0.0.1:5001/api/v0",
+  "allow": {
+    "<ed25519 public key, 64 hex>": {"name": "who this is", "quotaBytes": 1073741824}
+  }
+}
