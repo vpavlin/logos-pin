@@ -119,4 +119,43 @@ blocks expire unless renewed (see Retention).
   device's Storage node connected to the hub until a hub-signed `kept` or `failed`, and show it on
   the document. Renew before `until`.
 - Readers `connect()` to the hub, then fetch as from any source: every block is hash-checked, so
-  the hub can refuse or watch, never alter.
+  the hub can refuse or watch, never alter. This needs storage_module 3.0.3 (logos-storage PR
+  #1540), whose connect() makes the peer a download source; Basecamp 0.3.2's bundled 3.0.2
+  connects but never asks it. fileverse_core requires ~3.0.3.
+
+## v1.1: the LNS tier (frozen 2026-11-26)
+
+Anyone with an LNS name (jefdiesel/logos-names) may use the hub within small limits, without
+being on the allow-list. v1 clients and hubs keep working: the field is optional.
+
+- **Linking a key to a name.** The name's holder sets the text entry `logos-pin.key` to the
+  installation's ed25519 public key, 64 lowercase hex. Several installations: several keys in
+  the one value, separated by spaces or commas. Only the holder can set entries, so the entry
+  is the proof (as WhisperBox's ADR 0019 does with `whisperbox.address`).
+- **Request:** an optional `"name"`, already normalised as LNS spec section 2 (trim, lower
+  case, drop `lns:`, then `@`, then a trailing `.lez`; 1-32 of `a-z0-9-`, not starting or
+  ending with `-`). It is signed with the rest, like every field.
+- **Hub:** a key on the allow-list is judged as in v1, whether or not a name comes with it.
+  Otherwise, with a `name`: resolve it on the hub's configured network (below), require an
+  active record whose `logos-pin.key` lists `key`, then apply the LNS tier:
+  - each Storage dataset at most **1 MB** (`datasetSize` from the manifest, read before
+    fetching);
+  - per name: 50 MB and 100 datasets per 30 days (charged on real size, renewals too),
+    shared by every key the name lists. The numbers are the hub's to change.
+  - IPFS roots: only from allow-listed keys (Kubo gives no size before fetching).
+- **Refusals** (`state: "refused"`, `why`): `unknown key` (no name, not listed), `unknown name`,
+  `name has no logos-pin.key`, `key not on name`, `too large`, `quota`, `name lookup failed`
+  (the network could not be asked; try again later).
+- **Network: a hub setting, never in the message.** The hub's config names the LEZ RPC URL and
+  the LNS registry program ID, so it can move between Logos's public LEZ testnet and the LNS
+  Bridge test network (or mainnet) without a client change. The hub's README says which one it
+  uses, so users register their names there. Answers for a name are cached ~10 minutes
+  (negative ones too) and dropped when the network setting changes.
+- **Cost on the hub:** a new name costs an Argon2id derivation (64 MiB, ~0.1 s) and an RPC read,
+  so the hub derives only after a request's signature checks, at most one new name per key per
+  minute, with a global cap.
+- **Trust:** the hub believes the RPC it asks (LEZ reads carry no proof): its own node or one
+  it trusts.
+- **What it stops, and what not:** on testnet a name costs a refundable deposit in free faucet
+  coins and ~20 minutes, so one person can hold many names. Names make abuse slower and
+  per-name, not impossible; each request also needs an RLN membership on Delivery.

@@ -1,7 +1,18 @@
 {
   "storageApi": "http://127.0.0.1:8080/api/storage/v1",
-  "kuboApi": "http://127.0.0.1:5001/api/v0",
   "allow": {
-    "<ed25519 public key, 64 hex>": {"name": "who this is", "quotaBytes": 1073741824}
+    "<ed25519 public key, 64 hex>": {
+      "name": "who this is",
+      "quotaBytes": 1073741824
+    }
+  },
+  "lns": {
+    "network": "Logos public LEZ testnet v0.3",
+    "rpc": "https://testnet.lez.logos.co/",
+    "registry": "38jEfVV1RCyMzu1FGbYcCn5FqxCxKyY58VgzjruAh2gq",
+    "quotaBytes": 50000000,
+    "maxDatasets": 100,
+    "maxDatasetBytes": 1000000,
+    "maxLookupsPerMinute": 20
   }
 }

@@ -1,20 +1,23 @@
 #!/usr/bin/env python3
-"""logos-pin v1 hub: a public cache for published documents (spec: PIN-HUB.md).
+"""logos-pin v1.1 hub: a public cache for published documents (spec: PIN-HUB.md).
 
-Listens on Logos Delivery for signed pin requests, keeps what allowed keys ask for on this
-machine's Logos Storage node (and the IPFS roots on Kubo), and answers on the status topic,
-signed with the hub's own ed25519 key.
+Listens on Logos Delivery for signed pin requests and keeps the Logos Storage datasets they name
+on this machine's Storage node, for allow-listed keys and (v1.1) for anyone whose LNS name lists
+their key in its `logos-pin.key` text entry, within small limits. IPFS roots are not kept (this
+hub runs no IPFS). Answers on the status topic, signed with the hub's own ed25519 key.
 
 Delivery goes through a logosctl session (delivery_module 0.3.3 with an RLN membership: every
 status message costs RLN budget, so status is sent on changes only). Storage goes through the
-node's REST API, Kubo through its local RPC API.
+node's REST API. LNS names resolve on the LEZ network named in hub.json (lns).
 
 Files (all under HUB_DIR):
-  hub.json     config: allow-list {key_hex: {"name", "quotaBytes"}}, endpoints, limits
+  hub.json     config: allow-list {key_hex: {"name", "quotaBytes"}}, storageApi, and
+               "lns": {"network", "rpc", "registry", "quotaBytes", "maxDatasets",
+               "maxDatasetBytes", "maxLookupsPerMinute"} (no "lns": allow-list only)
   hub-key      the hub's ed25519 secret (32 bytes hex, mode 600), made on first run
   state.json   pins, per-key usage, seen request ids
 """
-import base64, ipaddress, json, os, queue, re, subprocess, sys, threading, time, traceback
+import base64, hashlib, ipaddress, json, os, queue, re, subprocess, sys, threading, time, traceback
 import urllib.parse, urllib.request
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
@@ -40,6 +43,7 @@ lock = threading.RLock()
 jobs = queue.PriorityQueue()   # (-at, seq, job): newest requests first
 seq = [0]
 REFUSED_AT = {}   # key -> when it was last sent a refusal
+REFUSED_IDS = {}  # request id -> when it was refused (relays deliver a message several times)
 
 
 def log(*a):
@@ -63,7 +67,6 @@ def load_json(name, default):
 CFG = load_json("hub.json", {})
 CFG.setdefault("allow", {})
 CFG.setdefault("storageApi", "http://127.0.0.1:8080/api/storage/v1")   # set the real one in hub.json
-CFG.setdefault("kuboApi", "http://127.0.0.1:5001/api/v0")
 
 STATE = load_json("state.json", {"pins": {}, "usage": {}, "seen": {}})
 
@@ -82,7 +85,6 @@ def reload_cfg():
     if isinstance(c, dict):
         c.setdefault("allow", {})
         c.setdefault("storageApi", CFG["storageApi"])
-        c.setdefault("kuboApi", CFG["kuboApi"])
         CFG = c
 
 
@@ -225,7 +227,7 @@ def watch_loop(inbox):
         time.sleep(5)
 
 
-# ── Storage and Kubo ─────────────────────────────────────────────────────────
+# ── Storage ─────────────────────────────────────────────────────────────────
 
 def http(method, url, timeout=60, data=None):
     req = urllib.request.Request(url, method=method, data=data)
@@ -235,10 +237,6 @@ def http(method, url, timeout=60, data=None):
 
 def storage(method, path, timeout=60):
     return http(method, CFG["storageApi"] + path, timeout)
-
-
-def kubo(path, timeout=60):
-    return http("POST", CFG["kuboApi"] + path, timeout)
 
 
 def public_addr(ma):
@@ -337,29 +335,188 @@ def keep_storage(cid, frm, deadline):
     return None, "could not fetch within 30 minutes"
 
 
-def keep_ipfs(cid, deadline):
-    try:
-        left = max(60, int(deadline - time.time()))
-        st, _ = kubo("/pin/add?arg=" + urllib.parse.quote(cid) + "&recursive=true", timeout=left)
-        if st != 200:
-            return None, "pin failed"
-        st, body = kubo("/dag/stat?arg=" + urllib.parse.quote(cid) + "&progress=false", timeout=300)
-        s = json.loads(body.splitlines()[-1]) if body else {}
-        return int(s.get("Size") or s.get("TotalSize") or 0), None
-    except Exception as e:
-        return None, "pin failed: " + str(e)[:80]
-
-
 # ── requests ─────────────────────────────────────────────────────────────────
 
-def usage(key, now):
-    u = [e for e in STATE["usage"].get(key, []) if now - e[0] < RETAIN_MS]
-    STATE["usage"][key] = u
-    return sum(e[1] for e in u)
+def usage(owner, now):
+    u = [e for e in STATE["usage"].get(owner, []) if now - e[0] < RETAIN_MS]
+    STATE["usage"][owner] = u
+    return sum(e[1] for e in u), len(u)
+
+
+# ── LNS (v1.1): anyone whose LNS name lists their key in the text entry logos-pin.key ──
+
+B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+NAME = re.compile(r"^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?$")
+LNS_CACHE = {}          # name -> (when, network tag, result)
+LNS_NEW_BY_KEY = {}     # key -> when it last caused a new lookup
+LNS_NEW_TIMES = []      # when new lookups happened (global cap)
+LNS_GRACE_MS = 30 * DAY_MS
+
+
+def b58d(s):
+    n = 0
+    for c in s:
+        n = n * 58 + B58.index(c)
+    b = n.to_bytes((n.bit_length() + 7) // 8, "big")
+    return b"\0" * (len(s) - len(s.lstrip("1"))) + b
+
+
+def b58e(b):
+    n, s = int.from_bytes(b, "big"), ""
+    while n:
+        n, r = divmod(n, 58)
+        s = B58[r] + s
+    return "1" * (len(b) - len(b.lstrip(b"\0"))) + s
+
+
+def lns_cfg():
+    c = CFG.get("lns") or {}
+    return c if c.get("rpc") and c.get("registry") else None
+
+
+def lns_derive(name):
+    from cryptography.hazmat.primitives.kdf.argon2 import Argon2id
+    m = Argon2id(salt=b"logos-names/v5", length=32, iterations=3, lanes=1, memory_cost=65536).derive(name.encode())
+    return hashlib.sha256(b"logos-names/v5/id" + m).digest(), hashlib.sha256(b"logos-names/v5/key" + m).digest()
+
+
+class Borsh:
+    def __init__(self, b):
+        self.b, self.i = b, 0
+
+    def take(self, n):
+        if self.i + n > len(self.b):
+            raise ValueError("short")
+        v = self.b[self.i:self.i + n]
+        self.i += n
+        return v
+
+    def u8(self):
+        return self.take(1)[0]
+
+    def u32(self):
+        return int.from_bytes(self.take(4), "little")
+
+    def u64(self):
+        return int.from_bytes(self.take(8), "little")
+
+    def vec(self):
+        return self.take(self.u32())
+
+    def string(self):
+        return self.vec().decode()
+
+    def opt(self, n):
+        return self.take(n) if self.u8() else None
+
+
+def lns_lookup(name):
+    """('ok', [keys]) | ('refuse', why) | ('error', why). Reads the name's record and opens it."""
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    c = lns_cfg()
+    nid, nkey = lns_derive(name)
+    program = b58d(c["registry"])
+    seed = hashlib.sha256(b"logos-names/v5/name/" + nid).digest()
+    acct = hashlib.sha256(b"/LEE/v0.2/AccountId/PDA/".ljust(32, b"\0") + program + seed).digest()
+    req = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "getAccountView",
+                      "params": [{"account_id": b58e(acct), "program_account_id": c["registry"]}]}).encode()
+    try:
+        r = urllib.request.urlopen(urllib.request.Request(c["rpc"], data=req, headers={"Content-Type": "application/json"}), timeout=20)
+        res = json.loads(r.read(1 << 20)).get("result")
+    except Exception as e:
+        return "error", "name lookup failed"
+    if not res:
+        return "refuse", "unknown name"
+    data = res.get("data") or {}
+    states = data.get("actor_states") or data.get("shards") or {}
+    raw = states.get(c["registry"])
+    if not raw:
+        return "refuse", "unknown name"
+    try:
+        d = Borsh(bytes(raw))
+        version, _owner, expires, sealed = d.u8(), d.take(32), d.u64(), d.vec()
+    except Exception:
+        return "refuse", "unknown name"
+    if now_ms() >= expires + LNS_GRACE_MS:
+        return "refuse", "unknown name"
+    if not sealed:
+        return "refuse", "name has no logos-pin.key"
+    try:
+        plain = AESGCM(nkey).decrypt(sealed[:12], sealed[12:], b"logos-names/v5/record")
+        p = Borsh(plain)
+        if p.string() != name:
+            return "refuse", "name has no logos-pin.key"
+        p.opt(32)
+        p.opt(32)
+        p.vec()
+        texts = {}
+        for _ in range(min(p.u32(), 64)):
+            k, v = p.string(), p.string()
+            texts[k] = v
+    except Exception:
+        return "refuse", "name has no logos-pin.key"
+    v = texts.get("logos-pin.key")
+    if not v:
+        return "refuse", "name has no logos-pin.key"
+    keys = [k for k in re.split(r"[\s,]+", v.strip().lower()) if re.match(r"^[0-9a-f]{64}$", k)]
+    return ("ok", keys) if keys else ("refuse", "name has no logos-pin.key")
+
+
+def lns_keys(name, key):
+    """Cached lookup with the derivation limits. Same return shape as lns_lookup."""
+    c = lns_cfg()
+    tag = c["rpc"] + "|" + c["registry"]
+    now = time.time()
+    with lock:
+        hit = LNS_CACHE.get(name)
+        if hit and hit[1] == tag and now - hit[0] < LNS_CACHE_S:
+            return hit[2]
+        # A new derivation: one per key per minute, and a global cap.
+        if now - LNS_NEW_BY_KEY.get(key, 0) < 60:
+            return "error", "name lookup failed"
+        LNS_NEW_TIMES[:] = [t for t in LNS_NEW_TIMES if now - t < 60]
+        if len(LNS_NEW_TIMES) >= int(c.get("maxLookupsPerMinute", 20)):
+            return "error", "name lookup failed"
+        LNS_NEW_BY_KEY[key] = now
+        LNS_NEW_TIMES.append(now)
+    res = lns_lookup(name)
+    if res[0] != "error":
+        with lock:
+            LNS_CACHE[name] = (now, tag, res)
+            if len(LNS_CACHE) > 5000:
+                LNS_CACHE.clear()
+    log("lns", name, res[0], res[1] if res[0] != "ok" else len(res[1]))
+    return res
+
+
+LNS_CACHE_S = 600
+
+
+def tier_for(msg):
+    """Who may this request act as? ({owner, quota, maxCount, maxSize}, None) or (None, why)."""
+    key = msg["key"]
+    if key in CFG["allow"]:
+        return {"owner": key, "quota": int(CFG["allow"][key].get("quotaBytes", 0)),
+                "maxCount": None, "maxSize": None}, None
+    name = msg.get("name")
+    if name is None:
+        return None, "unknown key"
+    if not isinstance(name, str) or not NAME.match(name) or len(name) > 32:
+        return None, "unknown name"
+    c = lns_cfg()
+    if not c:
+        return None, "unknown key"
+    st, val = lns_keys(name, key)
+    if st != "ok":
+        return None, val
+    if key not in val:
+        return None, "key not on name"
+    return {"owner": "lns:" + name, "quota": int(c.get("quotaBytes", 50 * 1000 * 1000)),
+            "maxCount": int(c.get("maxDatasets", 100)), "maxSize": int(c.get("maxDatasetBytes", 1000 * 1000))}, None
 
 
 def validate(msg):
-    """Returns (ok, why). Checks shape, signature, freshness and the allow-list."""
+    """Returns (ok, why). Checks shape, signature and freshness (who may use the hub: tier_for)."""
     if not isinstance(msg, dict) or msg.get("v") != 1 or not check_types(msg):
         return False, "not a v1 request"
     if msg.get("type") not in ("pin", "unpin"):
@@ -386,9 +543,17 @@ def validate(msg):
         return False, "too many CIDs"
     if abs(now_ms() - msg["at"]) > SKEW_MS:
         return False, "stale"
-    if msg["key"] not in CFG["allow"]:
-        return False, "unknown key"
     return True, ""
+
+
+def refuse(msg, why):
+    # At most one refusal per key per 5 minutes: each answer costs RLN budget.
+    with lock:
+        if time.time() - REFUSED_AT.get(msg["key"], 0) < 300:
+            log("refusal not sent (rate limit)", why)
+            return
+        REFUSED_AT[msg["key"]] = time.time()
+    send_status({"id": msg["id"], "state": "refused", "why": why, "kept": []})
 
 
 def handle(raw, source):
@@ -399,47 +564,51 @@ def handle(raw, source):
     ok, why = validate(msg)
     if not ok:
         # Unsigned junk gets no answer (it would cost RLN budget); a signed request is told why.
-        if why in ("too many CIDs", "stale", "unknown key"):
+        if why in ("too many CIDs", "stale"):
             if why == "stale" and source == "history":
                 return   # old requests replayed from the Store are not news
-            # At most one refusal per key per 5 minutes: each answer costs RLN budget.
-            with lock:
-                last = REFUSED_AT.get(msg["key"], 0)
-                if time.time() - last < 300:
-                    log("refusal not sent (rate limit)", why)
-                    return
-                REFUSED_AT[msg["key"]] = time.time()
-            send_status({"id": msg["id"], "state": "refused", "why": why, "kept": []})
+            refuse(msg, why)
         else:
             log("dropped", why)
         return
     key, rid = msg["key"], msg["id"]
     with lock:
+        if rid in STATE["seen"].get(key, {}) or rid in REFUSED_IDS:
+            return   # a duplicate delivery
+    tier, why = tier_for(msg)
+    if not tier:
+        log("refused", rid, why, msg.get("name", ""))
+        with lock:
+            now = time.time()
+            REFUSED_IDS[rid] = now
+            if len(REFUSED_IDS) > 10000:
+                for k in [k for k, t in REFUSED_IDS.items() if now - t > 3600]:
+                    REFUSED_IDS.pop(k, None)
+        refuse(msg, why)
+        return
+    with lock:
         seen = STATE["seen"].setdefault(key, {})
-        if rid in seen:
-            return
         seen[rid] = msg["at"]
         cut = now_ms() - DAY_MS
         STATE["seen"][key] = {k: v for k, v in seen.items() if v > cut}
         save_state()
     if msg["type"] == "unpin":
-        unpin(msg)
+        unpin(msg, tier)
         return
     seq[0] += 1
-    jobs.put((-msg["at"], seq[0], msg))
+    jobs.put((-msg["at"], seq[0], (msg, tier)))
     if jobs.qsize() > 3:
         send_status({"id": rid, "state": "queued", "why": "", "kept": []})
 
 
-def unpin(msg):
-    key, dropped = msg["key"], []
+def unpin(msg, tier):
+    owner, dropped = tier["owner"], []
     with lock:
-        for kind, cids in (("storage", msg.get("storage", [])), ("ipfs", msg.get("ipfs", []))):
-            for c in cids:
-                p = STATE["pins"].get(kind + ":" + c)
-                if p and key in p["owners"]:
-                    del p["owners"][key]
-                    dropped.append(c)
+        for c in msg.get("storage", []):
+            p = STATE["pins"].get("storage:" + c)
+            if p and owner in p["owners"]:
+                del p["owners"][owner]
+                dropped.append(c)
         save_state()
     sweep()
     send_status({"id": msg["id"], "state": "kept", "why": "unpinned", "kept": dropped, "until": now_ms()})
@@ -447,76 +616,91 @@ def unpin(msg):
 
 def work():
     while True:
-        _, _, msg = jobs.get()
+        _, _, (msg, tier) = jobs.get()
         try:
-            process(msg)
+            process(msg, tier)
         except Exception:
             traceback.print_exc()
             send_status({"id": msg["id"], "state": "failed", "why": "hub error", "kept": []})
 
 
-def process(msg):
-    key, now = msg["key"], now_ms()
-    quota = int(CFG["allow"].get(key, {}).get("quotaBytes", 0))
+def process(msg, tier):
+    """Keeps the request's Storage datasets (IPFS roots are not kept: this hub runs no IPFS)."""
+    owner, now = tier["owner"], now_ms()
     deadline = time.time() + FETCH_WINDOW_S
     until = now + RETAIN_MS
     kept, failed, refused = [], [], []
-    for kind, cids in (("storage", msg.get("storage", [])), ("ipfs", msg.get("ipfs", []))):
-        for c in cids:
-            pid = kind + ":" + c
+
+    def fits(size):
+        b, n = usage(owner, now)
+        if tier["maxSize"] is not None and size > tier["maxSize"]:
+            return "too large"
+        if b + size > tier["quota"] or (tier["maxCount"] is not None and n + 1 > tier["maxCount"]):
+            return "quota"
+        return None
+
+    for c in msg.get("storage", []):
+        pid = "storage:" + c
+        with lock:
+            p = STATE["pins"].get(pid)
+        if p and p.get("size") is not None:
+            # Already here: a repeat pin renews (and is charged again).
             with lock:
-                p = STATE["pins"].get(pid)
-            if p and p.get("size") is not None:
-                # Already here: a repeat pin renews (and is charged again).
-                with lock:
-                    if usage(key, now) + p["size"] > quota:
-                        refused.append(c)
-                        continue
-                    STATE["usage"].setdefault(key, []).append([now, p["size"]])
-                    p["owners"][key] = until
-                    save_state()
-                kept.append(c)
-                continue
-            if kind == "storage":
-                connect(msg.get("from"))
-                size = manifest_size(c)
-                with lock:
-                    if size is not None and usage(key, now) + size > quota:
-                        refused.append(c)
-                        continue
-                size, why = keep_storage(c, msg.get("from"), deadline)
-            else:
-                size, why = keep_ipfs(c, deadline)
-                with lock:
-                    if size is not None and usage(key, now) + size > quota:
-                        try:
-                            kubo("/pin/rm?arg=" + urllib.parse.quote(c))
-                        except Exception:
-                            pass
-                        refused.append(c)
-                        continue
-            if size is None:
-                failed.append(c)
-                log("failed", pid, why)
-                continue
-            with lock:
-                STATE["usage"].setdefault(key, []).append([now, size])
-                STATE["pins"][pid] = {"size": size, "owners": {key: until}, "app": str(msg.get("app", ""))[:32]}
+                why = fits(p["size"])
+                if why:
+                    refused.append((c, why))
+                    continue
+                STATE["usage"].setdefault(owner, []).append([now, p["size"]])
+                p["owners"][owner] = until
                 save_state()
             kept.append(c)
-            log("kept", pid, size)
+            continue
+        connect(msg.get("from"))
+        size = manifest_size(c)
+        if size is not None:
+            with lock:
+                why = fits(size)
+            if why:
+                refused.append((c, why))
+                continue
+        size, why = keep_storage(c, msg.get("from"), deadline)
+        if size is None:
+            failed.append(c)
+            log("failed", pid, why)
+            continue
+        with lock:
+            why = fits(size)
+            if why:
+                # Bigger than its manifest said before fetching: drop it again.
+                refused.append((c, why))
+                try:
+                    storage("DELETE", "/data/" + c, timeout=120)
+                except Exception:
+                    pass
+                continue
+            STATE["usage"].setdefault(owner, []).append([now, size])
+            STATE["pins"][pid] = {"size": size, "owners": {owner: until}, "app": str(msg.get("app", ""))[:32]}
+            save_state()
+        kept.append(c)
+        log("kept", pid, size, owner[:24])
+    notes = []
+    if msg.get("ipfs"):
+        notes.append("ipfs not kept")
     if failed:
-        send_status({"id": msg["id"], "state": "failed", "why": "could not fetch " + str(len(failed)) + " of them",
+        send_status({"id": msg["id"], "state": "failed",
+                     "why": "; ".join(["could not fetch " + str(len(failed)) + " of them"] + notes),
                      "kept": kept, "until": until})
     elif refused and not kept:
-        send_status({"id": msg["id"], "state": "refused", "why": "quota", "kept": []})
+        send_status({"id": msg["id"], "state": "refused", "why": refused[0][1], "kept": []})
+    elif not kept and notes:
+        send_status({"id": msg["id"], "state": "refused", "why": "ipfs not kept", "kept": []})
     else:
-        st = {"id": msg["id"], "state": "kept", "why": "quota" if refused else "", "kept": kept, "until": until}
-        send_status(st)
+        why = "; ".join(([refused[0][1]] if refused else []) + notes)
+        send_status({"id": msg["id"], "state": "kept", "why": why, "kept": kept, "until": until})
 
 
 def sweep():
-    """Drops what no allowed key keeps any more (expired or unpinned)."""
+    """Drops what no owner keeps any more (expired or unpinned)."""
     now = now_ms()
     gone = []
     with lock:
@@ -529,8 +713,6 @@ def sweep():
         try:
             if kind == "storage":
                 storage("DELETE", "/data/" + c, timeout=120)
-            else:
-                kubo("/pin/rm?arg=" + urllib.parse.quote(c))
             with lock:
                 STATE["pins"].pop(pid, None)
             log("dropped", pid)

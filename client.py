@@ -2,7 +2,7 @@
 """Test client for the logos-pin hub: makes a key, signs a v1 request, prints it as JSON.
 
   client.py key KEYFILE                          make an ed25519 key, print its public key
-  client.py pin|unpin KEYFILE APP STORAGE_CIDS IPFS_CIDS PEER ADDRS   (lists comma-separated, "-" = none)
+  client.py pin|unpin KEYFILE APP STORAGE_CIDS IPFS_CIDS PEER ADDRS [LNS_NAME]   (lists comma-separated, "-" = none)
   client.py check-status HUBKEY_HEX < status.json   verify a hub status message
 """
 import json, os, sys, time
@@ -35,6 +35,8 @@ elif cmd in ("pin", "unpin"):
            "storage": lst(sys.argv[4]), "ipfs": lst(sys.argv[5]),
            "from": {"storagePeer": sys.argv[6], "addrs": lst(sys.argv[7])},
            "at": int(time.time() * 1000), "key": k.public_key().public_bytes_raw().hex()}
+    if len(sys.argv) > 8:
+        msg["name"] = sys.argv[8]
     msg["sig"] = k.sign(b"logos-pin/v1\n" + jcs(msg)).hex()
     print(json.dumps(msg, separators=(",", ":")))
 elif cmd == "check-status":
