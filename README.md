@@ -48,8 +48,11 @@ Readers `connect()` to the Storage peer before fetching (a node announces only ~
 - `pin-hub.service`: `python3 /root/pin-hub/hub.py`, log `/root/pin-hub/hub.log`, config
   `/root/pin-hub/hub.json` (allow-list, re-read every 10 minutes), state `/root/pin-hub/state.json`,
   key `/root/pin-hub/hub-key` (mode 600).
-- Delivery: the logosctl session in `/root/pin-hub` (`ctl.sh`), delivery_module 0.3.3 with RLN
-  membership #25. Do not run `/root/bubble-player` at the same time (same membership).
+- Delivery: the logosctl session in `/root/pin-hub` (`ctl.sh`), delivery_module 0.4.0. Other modules on
+  the host share its one node. `"rln": true` in hub.json sends with RLN proofs from the session's
+  membership (rate 600 per 10 minutes). If the chain is down at start, the hub starts with RLN off for an
+  hour; if nothing gets out for 10 minutes it falls back to RLN off for 12 hours, then tries again.
+  The network's entry nodes come from `/root/delivery-entry-nodes.json`
 - Storage: `storage-gateway-node.service` (REST on the mesh only, block TTL 100 years: the hub owns
   expiry and deletes after `until`).
 - Test client: `client.py` (`key`, `pin`, `unpin` with an optional LNS name, `check-status`).

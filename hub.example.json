@@ -14,5 +14,6 @@
     "maxDatasets": 100,
     "maxDatasetBytes": 1000000,
     "maxLookupsPerMinute": 20
-  }
+  },
+  "rln": false
 }

@@ -6,7 +6,7 @@ on this machine's Storage node, for allow-listed keys and (v1.1) for anyone whos
 their key in its `logos-pin.key` text entry, within small limits. IPFS roots are not kept (this
 hub runs no IPFS). Answers on the status topic, signed with the hub's own ed25519 key.
 
-Delivery goes through a logosctl session (delivery_module 0.3.3 with an RLN membership: every
+Delivery goes through a logosctl session (delivery_module 0.4.0, RLN per hub.json "rln", see "RLN" below: with it on, every
 status message costs RLN budget, so status is sent on changes only). Storage goes through the
 node's REST API. LNS names resolve on the LEZ network named in hub.json (lns).
 
@@ -156,6 +156,145 @@ def delivery_ok(reply):
     return reply.get("status") == "ok", res
 
 
+# ── RLN ─────────────────────────────────────────────────────────────────────
+# hub.json "rln": true = every message this node sends carries an RLN proof, if rln_module holds an
+# active membership. The node is shared (drand_core, WhisperBox), so a chain outage must not silence it:
+# when nothing gets out for a while, the hub restarts everything with RLN off and tries again later.
+
+RLN_REGISTRY = "logos:testnet:e72240617cdefc92c4f7ec302bbc0127e74ea426ec5680fcea4ba3058071c834"
+RLN_IDENTIFIER = "5e269b6a19fce081f5808b13442dcbc3522197638dd38df5a28bc4e55236b977"
+RLN_CONFIG = "GZFUHLEcsGeQFXHeKJGGGWXU1meq385vXGYqnQttW26P"
+RLN_ACTIVE_SECONDS = 90 * 86400      # the registry's active_duration
+RLN_RETRY_SECONDS = 12 * 3600        # how long RLN stays off after a fallback
+RLN_CHAIN_RETRY_SECONDS = 3600       # the same when the chain was down at start
+RLN = {"on": False, "since": 0, "lastOut": 0, "want": None}
+COUNTS = {"propagated": 0, "sent": 0, "error": 0}
+
+
+def rln_silent_limit():
+    return int(CFG.get("rlnSilentSeconds", 600))
+
+
+def call_json(*args, timeout=90):
+    """The module's own JSON answer (a string inside the reply), or {}."""
+    r = ctl("call", *args, timeout=timeout).get("result")
+    if isinstance(r, str):
+        try:
+            r = json.loads(r)
+        except Exception:
+            return {}
+    return r if isinstance(r, dict) else {}
+
+
+def rln_membership():
+    for m in call_json("rln_module", "get_memberships", "str:" + RLN_REGISTRY).get("memberships") or []:
+        if m.get("state") == "active":
+            return m
+    return None
+
+
+def want_rln():
+    if RLN["want"] is None:          # decided once a run: the node keeps the mode it was made with
+        RLN["want"] = decide_rln()
+    return RLN["want"]
+
+
+def rln_off_for(seconds, why):
+    with open(os.path.join(HUB_DIR, "rln-fallback.json"), "w") as f:
+        json.dump({"until": int(time.time()) + int(seconds), "why": why, "at": int(time.time())}, f)
+
+
+def decide_rln():
+    if CFG.get("rln") is not True:
+        return False
+    fb = load_json("rln-fallback.json", None)
+    if fb and time.time() < fb.get("until", 0):
+        log("RLN off until", time.strftime("%FT%TZ", time.gmtime(fb["until"])), "-", fb.get("why"))
+        return False
+    ctl("call", "rln_lez_module", "use_network", "str:testnet")
+    # Started while the chain is down, rln_module says Ready but can't make proofs and nothing gets out
+    # (tested 2026-12-03). A chain that goes down later is fine: the node works from what it has cached.
+    for i in range(4):
+        if call_json("rln_lez_module", "check_registry", "str:" + RLN_CONFIG, timeout=30).get("status") == "ok":
+            break
+        time.sleep(5)
+    else:
+        rln_off_for(RLN_CHAIN_RETRY_SECONDS, "the LEZ chain didn't answer at start")
+        log("ALERT RLN off: the LEZ chain didn't answer at start")
+        return False
+    for _ in range(6):
+        m = rln_membership()
+        if m:
+            log("RLN on: membership leaf", m.get("leaf_index"), "rate", m.get("rate_limit"))
+            return True
+        time.sleep(5)
+    log("RLN off: no active membership found")
+    return False
+
+
+def restart_all(why):
+    """Stop the daemon with the node in it and exit; systemd starts the hub again (drand-relay reloads its module)."""
+    log("restarting the session:", why)
+    ctl("daemon", "stop", timeout=40)
+    os._exit(1)
+
+
+def rln_fall_back(why):
+    rln_off_for(CFG.get("rlnRetrySeconds", RLN_RETRY_SECONDS), why)
+    log("ALERT RLN fallback:", why)
+    restart_all("RLN off")
+
+
+def count_loop():
+    """Counts what the node gets out, for every module that shares it."""
+    while True:
+        try:
+            p = subprocess.Popen([CTL, "watch", "delivery_module"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+            for line in p.stdout:
+                for ev, k in (("messagePropagated", "propagated"), ("messageSent", "sent"), ("messageError", "error")):
+                    if '"event":"%s"' % ev in line:
+                        COUNTS[k] += 1
+                        if k != "error":
+                            RLN["lastOut"] = time.time()
+                        elif COUNTS[k] % 20 == 1:
+                            log("send error", line[:300].strip())
+            p.wait()
+        except Exception:
+            traceback.print_exc()
+        time.sleep(5)
+
+
+def rln_silent(now, rln, connected, limit):
+    """True when RLN is on and nothing got out for `limit` seconds although the node has peers.
+    drand_core sends every 9 s, so silence means sends fail (or drand's sources do: falling back is harmless)."""
+    return rln["on"] and connected and now - max(rln["since"], rln["lastOut"]) > limit
+
+
+def rln_loop():
+    ticks = 0
+    while True:
+        time.sleep(30)
+        ticks += 1
+        try:
+            if ticks % 20 == 0:
+                q = call_json("rln_module", "get_epoch_quota", "str:" + RLN_REGISTRY, "str:" + RLN_IDENTIFIER, "str:%d" % time.time()) if RLN["on"] else {}
+                log("out since start:", json.dumps(COUNTS), "rln", "on" if RLN["on"] else "off", json.dumps(q.get("value", q))[:200] if q else "")
+                m = rln_membership() if CFG.get("rln") is True and ticks % 2880 == 20 else None
+                if m and m.get("submitted_at") and m["submitted_at"] + RLN_ACTIVE_SECONDS - time.time() < 14 * 86400:
+                    log("ALERT the RLN membership ends on", time.strftime("%F", time.gmtime(m["submitted_at"] + RLN_ACTIVE_SECONDS)), "- renew it")
+            if RLN["on"]:
+                ok, res = delivery_ok(ctl("call", "delivery_module", "getConnectionStatus"))
+                if rln_silent(time.time(), RLN, ok and (res or {}).get("value") == "Connected", rln_silent_limit()):
+                    rln_fall_back("nothing got out for %d s" % rln_silent_limit())
+            elif CFG.get("rln") is True:
+                fb = load_json("rln-fallback.json", None)
+                if fb and time.time() > fb.get("until", 0) and ticks % 20 == 0:
+                    if call_json("rln_lez_module", "check_registry", "str:" + RLN_CONFIG).get("status") == "ok" and rln_membership():
+                        restart_all("trying RLN again")
+        except Exception:
+            traceback.print_exc()
+
+
 def bring_up():
     st = ctl("status")
     if (st.get("daemon") or {}).get("status") != "running":
@@ -167,11 +306,20 @@ def bring_up():
             if (ctl("status").get("daemon") or {}).get("status") == "running":
                 break
     ctl("module", "load", "delivery_module", timeout=120)
-    ctl("call", "liblogos_lez_rln_module", "use_network", "str:testnet")
-    cfg = json.dumps({"mode": "Core", "preset": "logos.test", "messagingOverrides": {"logLevel": "ERROR"}})
+    # With RLN, the network's preset (it names the registry); Mix stays off, it needs the chain just to
+    # start. Without, the same network spelled out with RLN off, as loam_core 0.8.0 does.
+    entry = json.load(open("/root/delivery-entry-nodes.json"))
+    rln = want_rln()
+    cfg = {"mode": "Core", "tcpPort": 0, "discv5UdpPort": 0, "logLevel": "ERROR", "entryNodes": entry}
+    if rln:
+        cfg.update({"preset": "logos.test", "mix": False})
+    else:
+        cfg.update({"preset": "", "clusterId": 2, "numShardsInNetwork": 8, "maxMessageSize": "150KiB",
+                    "discv5Discovery": True, "enableKadDiscovery": True, "reliabilityEnabled": True})
+    cfg = json.dumps(cfg)
     ok, _ = delivery_ok(ctl("call", "delivery_module", "createNode", "str:" + cfg))
-    if not ok:
-        ctl("call", "delivery_module", "getNodeInfo", "str:Version")
+    if ok:   # a node that already runs keeps the RLN mode it was made with
+        RLN.update(on=rln, since=time.time())
     ctl("call", "delivery_module", "start", timeout=60)
     for t in (REQ_TOPIC, STATUS_TOPIC):
         ok, res = delivery_ok(ctl("call", "delivery_module", "subscribe", "str:" + t))
@@ -187,14 +335,14 @@ def send_status(msg):
     msg.pop("sig", None)
     msg["sig"] = KEY.sign(signing_bytes(TAG_STATUS, msg)).hex()
     body = base64.b64encode(json.dumps(msg, separators=(",", ":")).encode()).decode()
-    for attempt in range(3):
+    for attempt in range(8):
         ok, res = delivery_ok(ctl("call", "delivery_module", "send", "str:" + STATUS_TOPIC,
                                   "json:" + json.dumps({"_bytes": body})))
         if ok:
             log("status", msg["id"], msg["state"], msg.get("why", ""), len(msg.get("kept", [])))
             return True
         log("status send failed", res)
-        time.sleep(5 * (attempt + 1))
+        time.sleep(min(30, 5 * (attempt + 1)))
     return False
 
 
@@ -738,8 +886,14 @@ def housekeeping():
 
 def main():
     log("logos-pin hub, key", KEY_HEX)
+    tries = 0
     while not bring_up():
+        tries += 1
+        if RLN["on"] and tries >= 6:
+            rln_fall_back("the node didn't start with RLN")
         time.sleep(30)
+    threading.Thread(target=count_loop, daemon=True).start()
+    threading.Thread(target=rln_loop, daemon=True).start()
     inbox = queue.Queue()
     threading.Thread(target=watch_loop, args=(inbox,), daemon=True).start()
     for _ in range(2):
